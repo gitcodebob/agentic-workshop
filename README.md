@@ -28,7 +28,7 @@ The foreman:
 - watches with heartbeats, catching missed signals, pending permission requests, usage-limit
   stalls and daemon restarts;
 - checks each merge itself;
-- archives the workspace, ticks the item off with its PR number, and reports to you;
+- ticks each accepted merge with its PR number and immediately archives its worker via Paseo;
 - runs the deploy-level check (end-to-end tests, recordings) once at the end of the cycle.
 
 It keeps its state in a comment block at the top of the TODO file. So `/foreman-start` also
@@ -40,6 +40,19 @@ The mechanical steps run through one script, `scripts/foreman.py`, rather than t
 model: picking the TODO file, writing the block and the checklist markers, renaming the workspace, moving and commenting on tickets, the heartbeat scan of all workers, checking that a PR is
 really merged, checking that the workers may merge on their own, and checking the machine's free RAM (zram counted, memory pressure watched), which sets the parallel limit (at most three; a regular worker counts 0.4 GiB, a heavy one 1.3 GiB). Run it with `--help`
 for the commands.
+
+### Worker cleanup
+
+`state done TODO.md ITEM --pr NUMBER` verifies the merge before completing the ticket.
+It asks Paseo to archive the assigned idle worker when its worktree is clean and its branch
+and HEAD match the PR. Paseo removes the worktree, including Git-ignored files.
+Save deliverables in the PR. To preserve a workspace, use `state done … --keep` or run
+`foreman.py keep "reason"` inside the worker after merging. The latter creates a local
+`.foreman-keep` file. Leave it in place until the material is safe.
+
+A blocked archive leaves the ticket complete. Once the issue is resolved,
+`foreman.py cleanup TODO.md` retries only the pending workspaces listed in the Foreman block.
+It never uses force. An explicit `--keep` excludes the workspace from retries.
 
 ### Requirements
 
