@@ -2,11 +2,13 @@
 """Deterministic helpers for the foreman-start skill.
 
 Every subcommand prints a few short lines meant for an agent to read, and exits 0 unless it was
-called wrongly. A failed side effect (a ticket move or comment, a workspace rename) is reported in
+called wrongly or a required merge cannot be verified. A failed side effect (a ticket move or comment, a workspace rename) is reported in
 one line and never stops the cycle. No command waits on stdin, and every outside call has a timeout.
 
   find-todo  [PATH]                          pick the TODO file, say whether a cycle runs in it
   state      show|set|start|unmark|done  TODO ...
+  cleanup    TODO                            retry pending worker archives
+  keep       REASON                          preserve this worker checkout after its merge
   name       [DONE TOTAL] [--ws ID]          name the own workspace `Foreman (DONE/TOTAL)`, or read it
   ticket     detect | move KEY start|done | comment KEY TEXT   [--todo TODO]
   check      TODO                            one scan of every running workspace and open question
@@ -161,6 +163,18 @@ class Todo:
         m = re.search(r"wks_\w+", v)
         return m.group(0) if m else (v.split()[0] if v else None)
 
+    def assigned(self, ws):
+        return any(r.startswith(f"← running: {ws} /") for _, _, _, r in self.items())
+
+    def queue_cleanup(self, ws, agent, number):
+        # Save the assignment together with the tick so a retry never has to guess ownership.
+        self.set_line(f"cleanup {ws}", f"{agent} {number}")
+
+    def clear_cleanup(self, ws):
+        block = BLOCK_RE.search(self.text)
+        body = re.sub(rf"(?m)^cleanup {re.escape(ws)}: .*\n?", "", block.group(1))
+        self.text = self.text[:block.start(1)] + body + self.text[block.end(1):]
+
     # -- checklist
     def items(self):
         """[(line index, checked, text without markers, running marker or '')]"""
@@ -295,6 +309,119 @@ def cmd_find_todo(a):
         out(f"also: {other}")
 
 
+# ---------------------------------------------------------------------------- worker cleanup
+
+ASSIGNMENT = re.compile(r"← running: (wks_[\w-]+) / agent ([\w-]+) / .*")
+PENDING = re.compile(r"^cleanup (wks_[\w-]+): ([\w-]+) ([1-9]\d*)$", re.M)
+KEEP = ".foreman-keep"
+
+
+def checked(*cmd):
+    code, so, se = run(list(cmd))
+    if code:
+        raise ValueError(se or so or f"{cmd[0]} exited {code}")
+    return so
+
+
+def merged_pr(t, number):
+    if not re.fullmatch(r"[1-9]\d*", number):
+        raise ValueError("expected a PR number")
+    pr = json.loads(checked("gh", "pr", "view", number, "--json",
+                            "number,state,baseRefName,headRefName,headRefOid,mergeCommit"))
+    base = (t.field("default branch") or "").partition(" ")[0]
+    if not base or pr.get("number") != int(number) or pr.get("state") != "MERGED" or pr.get("baseRefName") != base:
+        raise ValueError(f"PR #{number} not verified as merged into {base or 'the default branch'}")
+    sha = (pr.get("mergeCommit") or {}).get("oid", "")
+    if not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        raise ValueError("missing merge commit")
+    checked("git", "check-ref-format", "--branch", base)
+    ref = f"refs/remotes/origin/{base}"
+    checked("git", "fetch", "-q", "--no-tags", "origin", f"refs/heads/{base}:{ref}")
+    if run(["git", "merge-base", "--is-ancestor", sha, ref])[0]:
+        raise ValueError(f"merge commit not verified on origin/{base}")
+    return pr
+
+
+def cmd_keep(a):
+    root = Path(checked("git", "rev-parse", "--show-toplevel"))
+    if not (root / ".git").is_file():
+        sys.exit("keep requires a linked worker worktree")
+    try:
+        with (root / KEEP).open("x") as f:
+            f.write(a.reason + "\n")
+    except FileExistsError:
+        pass
+    out(f"KEPT {root} ({KEEP})")
+
+
+def archive_worker(t, ws, agent, pr):
+    owner = t.own_workspace()
+    if not owner or ws == owner or t.assigned(ws):
+        raise ValueError("protected or still assigned workspace")
+    spaces = json.loads(checked("paseo", "workspace", "ls", "--background", "--json"))
+    root = Path(checked("git", "rev-parse", "--show-toplevel"))
+    if not any(w["workspaceId"] == owner and w["cwd"] == str(root) for w in spaces):
+        raise ValueError("run from the owning Foreman checkout")
+    worker = next((w for w in spaces if w["workspaceId"] == ws), None)
+    if not worker or worker.get("isolation") != "worktree":
+        raise ValueError("worker worktree unavailable")
+    path = Path(worker["cwd"]).resolve(strict=True)
+    git = ("git", "-C", str(path))
+    common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if (path == root or path in root.parents or path in t.path.parents or not (path / ".git").is_file()
+            or sum(Path(w["cwd"]).resolve() == path for w in spaces) != 1
+            or checked(*git, "rev-parse", "--show-toplevel") != str(path)
+            or checked(*git, *common) != checked("git", *common)):
+        raise ValueError("shared, protected or unrelated checkout")
+    if os.path.lexists(path / KEEP):
+        raise ValueError(f"{KEEP} in {path}")
+    agents = json.loads(checked("paseo", "agent", "ls", "--global", "--background", "--json"))
+    matches = [a for a in agents if a.get("workspaceId") == ws]
+    if (len(matches) != 1 or matches[0].get("id") != agent
+            or Path(matches[0]["cwd"]).expanduser().resolve() != path):
+        raise ValueError("worker assignment changed or shared")
+    a = matches[0]
+    parent = (a.get("labels") or {}).get("paseo.parent-agent-id")
+    if not parent or not any(p.get("id") == parent and p.get("workspaceId") == owner for p in agents):
+        raise ValueError("worker parent not in Foreman workspace")
+    background = a.get("backgroundWork") or {}
+    if (a.get("status") not in ("idle", "closed") or a.get("waitingOn")
+            or background.get("count") or background.get("runningCount")):
+        raise ValueError("worker busy")
+    branch = checked(*git, "branch", "--show-current")
+    if (not branch or branch == pr["baseRefName"] or branch != pr["headRefName"]
+            or checked(*git, "rev-parse", "HEAD") != pr["headRefOid"]):
+        raise ValueError("branch or HEAD differs from merged PR")
+    admin = Path(checked(*git, "rev-parse", "--absolute-git-dir"))
+    if any((admin / f).exists() for f in ("locked", "rebase-apply", "rebase-merge", "MERGE_HEAD",
+                                         "CHERRY_PICK_HEAD", "BISECT_LOG", "sequencer")):
+        raise ValueError("locked worktree or Git operation in progress")
+    if checked(*git, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"):
+        raise ValueError("local changes")
+    result = checked("paseo", "workspace", "archive", ws)
+    if path.exists():
+        raise ValueError(f"workspace archived but path remains at {path}\n{result}")
+
+
+def cleanup(t, ws, agent, number, pr=None):
+    try:
+        archive_worker(t, ws, agent, pr or merged_pr(t, number))
+    except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
+        return out(f"KEPT {ws} PR #{number}: {exc}")
+    t = Todo(t.path)
+    if t.field(f"cleanup {ws}") != f"{agent} {number}":
+        return out(f"ARCHIVED {ws} PR #{number}, cleanup record changed")
+    t.clear_cleanup(ws)
+    t.save()
+    out(f"ARCHIVED {ws} PR #{number}")
+
+
+def cmd_cleanup(a):
+    t = Todo(a.todo)
+    for pending in PENDING.finditer(t.block() or ""):
+        cleanup(t, *pending.groups())
+
+
 # ---------------------------------------------------------------------------- state
 
 def cmd_state(a):
@@ -335,6 +462,8 @@ def cmd_state(a):
         i, _, text, _ = t.find_item(a.item)
         base = RUNNING_RE.sub("", t.line(i))
         t.replace_line(i, f"{base} ← running: {a.ws} / agent {a.agent} / {a.profile}")
+        if t.field(f"cleanup {a.ws}"):
+            t.clear_cleanup(a.ws)
         t.save()
         out(f"running: line {i + 1}: {one_line(text, 80)}")
         return move_item_ticket(t, text, "start", a.no_ticket)
@@ -347,15 +476,35 @@ def cmd_state(a):
         return out(f"unmarked: line {i + 1}: {one_line(text, 80)}" if r else "nothing to unmark")
 
     if a.action == "done":
-        i, _, text, _ = t.find_item(a.item)
+        i, _, text, marker = t.find_item(a.item)
+        assignment = ASSIGNMENT.fullmatch(marker)
+        if marker and not a.pr:
+            sys.exit("worker completion requires --pr")
+        try:
+            pr = merged_pr(t, a.pr) if a.pr else None
+        except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
+            sys.exit(f"NOT DONE: {exc}")
         m = ITEM_RE.match(RUNNING_RE.sub("", t.line(i)))
         rest = m.group(4).rstrip()
         if a.pr and not re.search(rf"PR #{a.pr}\b", rest):
             rest += f" — PR #{a.pr}"
         t.replace_line(i, f"{m.group(1)}x{m.group(3)}{rest}")
+        archive = False
+        if assignment:
+            ws, agent = assignment.groups()
+            if a.keep or t.assigned(ws):
+                t.clear_cleanup(ws)
+                out(f"KEPT {ws}: " + ("explicit hold" if a.keep else "still assigned"))
+            else:
+                t.queue_cleanup(ws, agent, a.pr)
+                archive = True
+        elif marker:
+            out("KEPT worker: unknown assignment")
         t.save()
         out(f"ticked: line {i + 1}: {one_line(rest, 80)} → count it and run `name <done> <total>`")
-        return move_item_ticket(t, text, "done", a.no_ticket)
+        move_item_ticket(t, text, "done", a.no_ticket)
+        if archive:
+            cleanup(t, ws, agent, a.pr, pr)
 
 
 def move_item_ticket(t, text, which, skip):
@@ -565,7 +714,7 @@ def cmd_check(a):
             state = json.loads(so).get("state") if code == 0 and so else "?"
             verdict = f" · PR #{prs[0]} {state}"
             if state == "MERGED":
-                verdict += " → looks done: `verify-pr`, archive, `state done` (§6)"
+                verdict += " → review diff, then `state done` (§6)"
         else:
             idle_no_pr += 1
         lines.append(f"* {label}: {status} ({provider}){ws_note}{verdict}"
@@ -874,7 +1023,16 @@ def main():
     s = ss.add_parser("done", help="tick an item, move its ticket")
     s.add_argument("todo"); s.add_argument("item"); s.add_argument("--pr")
     s.add_argument("--no-ticket", action="store_true")
+    s.add_argument("--keep", action="store_true", help="leave this worker out of automatic cleanup")
     p.set_defaults(fn=cmd_state)
+
+    p = sub.add_parser("cleanup", help="retry pending worker archives")
+    p.add_argument("todo")
+    p.set_defaults(fn=cmd_cleanup)
+
+    p = sub.add_parser("keep", help="preserve the current worker worktree")
+    p.add_argument("reason")
+    p.set_defaults(fn=cmd_keep)
 
     p = sub.add_parser("name", help="name the own workspace `Foreman (DONE/TOTAL)`, or read the name")
     p.add_argument("done", nargs="?", type=int); p.add_argument("total", nargs="?", type=int)

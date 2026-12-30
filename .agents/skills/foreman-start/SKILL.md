@@ -16,7 +16,7 @@ Talk to the user in their language, and write the worker prompts in it too.
 
 - The paseo MCP tools must be available (`create_workspace`, `create_agent`,
   `get_agent_status`, `get_agent_activity`, `send_agent_prompt`, `respond_to_permission`,
-  `archive_workspace`, `create_heartbeat`, `delete_heartbeat`, `list_workspaces`, `list_agents`,
+  `create_heartbeat`, `delete_heartbeat`, `list_workspaces`, `list_agents`,
   `list_profiles`, `update_agent`, `rename_workspace`).
   Your client may show them with a prefix, for example `mcp__paseo__`. Deferred? Load them first,
   the way your client loads deferred tools.
@@ -32,15 +32,14 @@ Talk to the user in their language, and write the worker prompts in it too.
 ## The script
 
 `scripts/foreman.py`, next to this file, does the mechanical steps: finding the list, the foreman
-block, the checklist markers, the workspace name, ticket moves and comments, the heartbeat scan, the merge check and the machine check. Call it by its absolute path, as
+block, the checklist markers, the workspace name, ticket moves and comments, the heartbeat scan, merge verification, worker cleanup and the machine check. Call it by its absolute path, as
 `python3 <this skill's directory>/scripts/foreman.py <command>`; `--help` lists the commands.
 Write that call into the foreman block as `script:`, so heartbeats and a resumed cycle find it.
 
 Use it instead of doing these steps by hand, and don't edit the block or the markers yourself,
 except for the free-text lines (`lanes:`, `verify:` …), which you set with
 `state set`. It prints a few lines and exits 0 even when a side effect (a rename, a ticket move
-or comment) fails: read the output and act on it. It exits non-zero only when called wrongly, for example with
-an item that matches no open line or several; the error lists the candidates.
+or comment) fails: read the output and act on it. Invalid input or an unverified merge in `state done` exits non-zero and leaves the item open.
 
 ## Asking the user
 
@@ -239,22 +238,27 @@ waits on you: answer in one line. Lines starting with `!` or `*` need you. Look 
   holds uncommitted work, start an agent of another provider (e.g. Claude ↔ Codex; the profile
   notes say which) in the same workspace with a handover prompt (what is done, what remains), and
   record it with `state start … --agent <new id> --no-ticket`, or `check` keeps watching the old
-  agent. Archive and start fresh only when the worktree is clean.
+  agent. Keep the worktree until the item is merged.
 - **Out of its depth** (circling, repeating a failed fix) → raise its model or thinking option with
   `update_agent` (same provider only), and note the change in the item marker by running
   `state start` again with the new `--profile` and `--no-ticket`.
 
 **When a workspace is done:**
 
-1. Don't take the report on its word. Run `verify-pr <n> --todo <TODO>`: it says whether the PR
-   is merged and on the default branch, and lists the files it changed. Skim the key hunks
-   (`gh pr diff <n>`).
-2. Archive that workspace. Do this also when the merge failed, after you've captured the report.
-   Its worktree and memory are needed for the next one.
-3. Merged: `state done <TODO> <item> --pr <n>`. It ticks the item with its PR number and moves
-   its ticket, if it has one, to the done state (§2). Then raise `done` by one and run
-   `name <done> <total>`. A failed merge: `state unmark <TODO> <item>` instead; the item stays
-   open, its ticket stays where it is, and the count doesn't change.
+1. Read the report and skim the key hunks with `gh pr diff <n>`. Check any required evidence.
+2. Run `state done <TODO> <item> --pr <n>` from your checkout immediately after each accepted
+   merge. It checks the merge on the configured default branch, ticks the item, moves the ticket
+   and asks Paseo to archive its idle worker and worktree without force. Add `--keep` to preserve
+   the workspace for follow-up. A shared worker stays until its last assigned item.
+   Count each tick once and run `name <done> <total>`.
+   - `NOT DONE` leaves the item open. Resolve the verification issue first.
+   - `KEPT` leaves the ticket done. Report the reason verbatim. After the cause is resolved,
+     `cleanup <TODO>` rechecks pending workers without touching tickets. Never bypass a refusal.
+   - Never archive manually. Only a matching worker branch and PR tip in a clean linked worktree
+     qualify. Git-ignored files are disposable in worker worktrees across projects.
+3. Failed merge: preserve the workspace. If abandoning the attempt, run
+   `state unmark <TODO> <item>` to reopen the assignment. Keep the marker while waiting on merge
+   permission so that `state done` can still identify the worker.
 
    **The merge was denied**, and the PR is otherwise ready? Don't merge it another way. Run
    `permissions` and put one bullet under `Waiting on the user` that lists every PR waiting on a
@@ -308,7 +312,7 @@ When the last item is ticked:
    A failure on the code is a candidate item: propose it, don't fix it yourself.
 4. Leave your own workspace alone.
 5. Give one summary:
-   - every PR;
+   - every PR and any retained workspaces;
    - the result of the deploy-level verification;
    - what is live and what isn't;
    - the open decisions, as they stand under `Waiting on the user`. Without heartbeats a default
@@ -345,8 +349,9 @@ Reference: <the item's ticket key or TODO number, or "none">
   prescribes. Run at most one browser at a time.
 - One heavy step at a time: a verification chain, a browser run or a review subagent, never two
   at once.
-- Change nothing outside your worktree. Leave symlinks you create into other checkouts in place:
-  the foreman cleans up when archiving, and a deletion that needs permission stalls you.
+- Change nothing outside your worktree. It disappears after this ticket, including Git-ignored
+  files. Save all deliverables in the PR. Only if local material must survive, run
+  `python3 <absolute path>/scripts/foreman.py keep "<reason>"` after merging and report it.
 - Don't write to the user's memory, docs or other shared notes. Put what's worth keeping in your
   report; the foreman decides where it goes.
 - Don't deploy. You can't ask the user anything: make a defensible choice and report it.
@@ -387,7 +392,7 @@ Reference: <the item's ticket key or TODO number, or "none">
 ```
 Foreman check: run `<script call> check <TODO path>`. NO CHANGE? Answer in one line; it already
 names what waits on the user. Otherwise handle every line marked ! or *: done (a final report with
-a merged PR, or a failed merge)? Close it out per foreman-start §6 (verify-pr, archive, state done or state unmark) and start the next
+a merged PR, or a failed merge)? Close it out per foreman-start §6 (state done or state unmark) and start the next
 item. Stuck on a permission? Inspect it and answer. Idle with nothing running? Nudge it, phrased
 as a continuation. All idle at once without a report? Treat it as a daemon restart (§6). A
 DEFAULT DUE? Take it as the user's answer (§7) and say so in one line. Ask the user only in plain
@@ -402,5 +407,5 @@ Foreman resume check: run `<script call> check <TODO path>`. Did any running wor
 a usage or token limit? Resume it with send_agent_prompt ("Continue where you left off"). If that
 fails and its worktree holds uncommitted work, start an agent of another provider in the same
 workspace with a handover prompt (what is done, what remains) and record it with `state start …
---agent <new id> --no-ticket`; archive and start fresh only when the worktree is clean. Then apply the check in foreman-start §6, including a DEFAULT DUE (§7). Never ask with a tool that blocks your turn. Never archive <own workspace id>.
+--agent <new id> --no-ticket`; keep the worktree until the item is merged. Then apply the check in foreman-start §6, including a DEFAULT DUE (§7). Never ask with a tool that blocks your turn. Never archive <own workspace id>.
 ```
